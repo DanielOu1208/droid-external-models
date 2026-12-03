@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { capabilityIndex, chooseModels, describeModel, isChatModel, normalizeModelName, planProvider, toEntry, toggleModel, verifyKey } from "./catalog";
+import { capabilityIndex, chooseModels, cleanPastedKey, describeModel, isChatModel, normalizeModelName, planProvider, toEntry, toggleModel, verifyKey } from "./catalog";
 import { findLeftovers, findStaleRefs, fingerprint, isPreTicked, modelRef, removeEntries } from "./cleanup";
 import { isOwnedBy, mergeEntries } from "./droid";
 import { findKeys } from "./importer";
@@ -520,5 +520,77 @@ describe("shipped providers", () => {
 			expect(code).not.toMatch(/spawn.*\b(omp|hermes)\b/);
 		}
 		expect(existsSync(join(import.meta.dir, "cli.ts"))).toBe(true);
+	});
+});
+
+describe("cleaning pasted keys", () => {
+	test("strips quotes, Bearer, and env assignment wrappers", () => {
+		expect(cleanPastedKey("sk-live-1234")).toEqual({ value: "sk-live-1234", cleaned: false });
+		expect(cleanPastedKey('  "sk-live-1234"\n')).toEqual({ value: "sk-live-1234", cleaned: true });
+		expect(cleanPastedKey("Bearer sk-live-1234")).toEqual({ value: "sk-live-1234", cleaned: true });
+		expect(cleanPastedKey('export OPENROUTER_API_KEY="sk-or-v1-abc"')).toEqual({ value: "sk-or-v1-abc", cleaned: true });
+		expect(cleanPastedKey("ANTHROPIC_API_KEY='sk-ant-123'")).toEqual({ value: "sk-ant-123", cleaned: true });
+		expect(cleanPastedKey('"Bearer sk-live-1234"')).toEqual({ value: "sk-live-1234", cleaned: true });
+		expect(cleanPastedKey("ABCDEF123456=")).toEqual({ value: "ABCDEF123456=", cleaned: false });
+	});
+});
+
+describe("live metadata edge cases", () => {
+	test("recognizes MIME image modalities, ignores negative sentinel prices, and prefers recommended_api", () => {
+		const multi: Provider = { id: "zen", label: "Zen", envNames: ["ZEN_KEY"], listUrl: "https://zen.example/models" };
+		const described = describeModel(
+			"openrouter/auto",
+			{
+				display_name: "Auto Router",
+				created_at: "2026-11-09T12:00:00Z",
+				modalities: { input: ["text", "image/jpeg", "image/png"], output: ["text"] },
+				pricing: { prompt: "-1", completion: "-1" },
+				recommended_api: "messages",
+				api: {
+					"chat-completions": { base_url: "https://zen.example/v1" },
+					messages: { base_url: "https://zen.example/anthropic/v1" },
+				},
+			},
+			undefined,
+			multi,
+			undefined,
+		);
+		expect(described.name).toBe("Auto Router");
+		expect(described.released).toBe("2026-11-09");
+		expect(described.image).toBe(true);
+		expect(described.inputPrice).toBeUndefined();
+		expect(described.outputPrice).toBeUndefined();
+		expect(described.droidProvider).toBe("anthropic");
+		expect(described.baseUrl).toBe("https://zen.example/anthropic");
+	});
+
+	test("verifies Anthropic-style providers using x-api-key and anthropic-version", async () => {
+		const server = Bun.serve({
+			port: 0,
+			fetch(req) {
+				if (req.headers.get("x-api-key") === "sk-ant-ok" && req.headers.get("anthropic-version") === "2023-06-01") {
+					return Response.json({ data: [{ id: "claude-test", display_name: "Claude Test", created_at: "2026-11-09T00:00:00Z" }] });
+				}
+				return new Response("unauthorized", { status: 401 });
+			},
+		});
+		try {
+			const anthropic: Provider = {
+				id: "anthropic-test",
+				label: "Anthropic Test",
+				envNames: ["ANTHROPIC_API_KEY"],
+				listUrl: `http://localhost:${server.port}/v1/models`,
+				authStyle: "anthropic",
+				droidProvider: "anthropic",
+				baseUrl: `http://localhost:${server.port}`,
+			};
+			expect(await verifyKey(anthropic, "sk-ant-ok")).toBe("accepted");
+			expect(await verifyKey(anthropic, "sk-ant-bad")).toBe("rejected");
+			const plan = await planProvider(anthropic, "sk-ant-ok", DEFAULT_SETTINGS, {});
+			expect(plan.available[0]?.name).toBe("Claude Test");
+			expect(plan.available[0]?.released).toBe("2026-11-09");
+		} finally {
+			server.stop(true);
+		}
 	});
 });

@@ -1,7 +1,7 @@
 // Works out which models a provider offers, using its own model API plus models.dev.
 
 import { fixerBaseUrl, needsToolFix } from "./fixer";
-import type { DroidProvider, Provider } from "./providers";
+import type { AuthStyle, DroidProvider, Provider } from "./providers";
 import { helperCommand } from "./self";
 import type { ModelHealth, Settings } from "./store";
 
@@ -16,6 +16,7 @@ export interface Model {
 	name: string;
 	context?: number;
 	output?: number;
+	inputPrice?: number;
 	outputPrice?: number;
 	tools?: boolean;
 	reasoning?: boolean;
@@ -53,10 +54,12 @@ const droidBaseUrl = (provider: DroidProvider, url?: string) =>
 
 function resolveProtocol(provider: Provider, live: Json, md: Json, mdProvider: Json) {
 	if (provider.droidProvider) return { droidProvider: provider.droidProvider, baseUrl: provider.baseUrl };
-	const kind = Object.keys(live?.api ?? {})[0];
+	const apis = live?.api ?? {};
+	const recommended = typeof live?.recommended_api === "string" && live.recommended_api in apis && live.recommended_api in API_PROTOCOLS ? live.recommended_api : undefined;
+	const kind = recommended ?? Object.keys(apis).find(k => k in API_PROTOCOLS);
 	if (kind) {
 		const protocol = API_PROTOCOLS[kind];
-		return protocol ? { droidProvider: protocol, baseUrl: droidBaseUrl(protocol, live.api[kind].base_url) } : {};
+		return protocol ? { droidProvider: protocol, baseUrl: droidBaseUrl(protocol, apis[kind].base_url) } : {};
 	}
 	const protocol = NPM_PROTOCOLS[md?.provider?.npm ?? mdProvider?.npm];
 	return protocol ? { droidProvider: protocol, baseUrl: droidBaseUrl(protocol, md?.provider?.api ?? mdProvider?.api) } : {};
@@ -102,25 +105,35 @@ export function capabilityIndex(modelsDev: Json): Map<string, Capabilities> {
 	return index;
 }
 
+const hasImageModality = (modalities?: string[]) => modalities?.some(m => m === "image" || m.startsWith("image/"));
+
 // models.dev is preferred; a provider's own fields cover models it hasn't listed yet.
+const validPrice = (n: unknown): number | undefined => {
+	const value = typeof n === "number" ? n : typeof n === "string" && n.trim() !== "" ? Number(n) : Number.NaN;
+	return Number.isFinite(value) && value >= 0 ? value : undefined;
+};
+
 export function describeModel(id: string, live: Json, md: Json, provider: Provider, mdProvider: Json, known?: Capabilities): Model {
-	const perToken = Number(live?.pricing?.completion);
+	const promptPerToken = validPrice(live?.pricing?.prompt);
+	const perToken = validPrice(live?.pricing?.completion);
 	const inputs: string[] | undefined = md?.modalities?.input ?? live?.modalities?.input ?? live?.architecture?.input_modalities;
 	const outputs: string[] | undefined = md?.modalities?.output ?? live?.modalities?.output ?? live?.architecture?.output_modalities;
-	const image = inputs?.includes("image") ?? known?.image ?? (VISION_NAMES.test(id) ? true : undefined);
+	const image = hasImageModality(inputs) ?? known?.image ?? (VISION_NAMES.test(id) ? true : undefined);
+	const createdAt = typeof live?.created_at === "string" ? live.created_at.slice(0, 10) : "";
 	return {
 		id,
-		name: md?.name ?? live?.name ?? id,
+		name: md?.name ?? live?.name ?? live?.display_name ?? id,
 		context: md?.limit?.context ?? live?.limit?.context ?? live?.context_length,
 		output: md?.limit?.output ?? live?.limit?.output ?? live?.top_provider?.max_completion_tokens,
-		outputPrice: md?.cost?.output ?? live?.cost?.text?.output?.price ?? (Number.isFinite(perToken) ? perToken * 1e6 : undefined),
+		inputPrice: validPrice(md?.cost?.input) ?? validPrice(live?.cost?.text?.input?.price) ?? (promptPerToken !== undefined ? promptPerToken * 1e6 : undefined),
+		outputPrice: validPrice(md?.cost?.output) ?? validPrice(live?.cost?.text?.output?.price) ?? (perToken !== undefined ? perToken * 1e6 : undefined),
 		tools: md?.tool_call ?? live?.capabilities?.tools?.supported ?? live?.supported_parameters?.includes("tools") ?? known?.tools,
 		reasoning: md?.reasoning ?? live?.capabilities?.reasoning?.supported ?? live?.supported_parameters?.includes("reasoning"),
 		efforts: md?.reasoning_options?.find((o: Json) => o.type === "effort")?.values ?? live?.capabilities?.reasoning?.effort,
 		image,
 		advertisedImage: image,
 		textOutput: outputs?.includes("text") ?? known?.textOutput,
-		released: md?.release_date ?? live?.release_date ?? (live?.created ? new Date(live.created * 1000).toISOString().slice(0, 10) : ""),
+		released: md?.release_date ?? live?.release_date ?? (createdAt || (live?.created ? new Date(live.created * 1000).toISOString().slice(0, 10) : "")),
 		deprecated: md?.status === "deprecated" || md?.status === "alpha",
 		...resolveProtocol(provider, live, md, mdProvider),
 	};
@@ -158,10 +171,28 @@ export function toEntry(m: Model, provider: Provider, settings: Settings): Entry
 	};
 }
 
-async function request(url: string, key?: string): Promise<Response | null> {
+// Cleans common copy/paste wrappers like quotes, `Bearer `, or `ENV_VAR=` around an API key.
+export function cleanPastedKey(raw: string): { value: string; cleaned: boolean } {
+	const unquote = (s: string) => s.trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+	let next = unquote(raw);
+	next = next.replace(/^export\s+/i, "").trim();
+	next = next.replace(/^[A-Z][A-Z0-9_]*_[A-Z0-9_]*\s*=\s*(?=\S)/, "");
+	next = unquote(next);
+	next = next.replace(/^Bearer\s+/i, "");
+	const value = unquote(next).replace(/\s+/g, "");
+	const plain = raw.replace(/\s+/g, "");
+	return { value, cleaned: value !== plain };
+}
+
+async function request(url: string, key?: string, authStyle: AuthStyle = "bearer"): Promise<Response | null> {
 	try {
 		const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "droid-models" };
-		if (key) headers.Authorization = `Bearer ${key}`;
+		if (authStyle === "anthropic") {
+			headers["anthropic-version"] = "2023-06-01";
+			if (key) headers["x-api-key"] = key;
+		} else if (key) {
+			headers.Authorization = `Bearer ${key}`;
+		}
 		let current = url;
 		for (let hop = 0; hop < 4; hop++) {
 			const response = await fetch(current, { headers, redirect: "manual", signal: AbortSignal.timeout(25_000) });
@@ -195,11 +226,11 @@ export async function verifyKey(provider: Provider, key: string): Promise<KeyChe
 	if (isClaudeSubscriptionToken(key)) return "subscription";
 	const url = provider.verifyUrl ?? provider.listUrl;
 	if (!url) return "unverified";
-	const withKey = await request(url, key);
+	const withKey = await request(url, key, provider.authStyle);
 	if (isRejection(withKey)) return "rejected";
 	if (!withKey?.ok) return "unverified";
 	// A public URL answers anyone, so a success there says nothing about the key.
-	return isRejection(await request(url)) ? "accepted" : "unverified";
+	return isRejection(await request(url, undefined, provider.authStyle)) ? "accepted" : "unverified";
 }
 
 export interface Plan {
@@ -230,7 +261,7 @@ export function buildPlan(plan: Plan, settings: Settings, health?: Record<string
 export async function planProvider(provider: Provider, key: string | null, settings: Settings, modelsDev: Json, health?: Record<string, ModelHealth>): Promise<Plan> {
 	const mdProvider = provider.modelsDevKey ? modelsDev?.[provider.modelsDevKey] : undefined;
 	const mdModels: Json = mdProvider?.models ?? {};
-	const response = provider.listUrl ? await request(provider.listUrl, key ?? undefined) : null;
+	const response = provider.listUrl ? await request(provider.listUrl, key ?? undefined, provider.authStyle) : null;
 	// A dead key must not fall through to the models.dev list, or we'd add models that can't work.
 	if (key && isRejection(response)) {
 		return { provider, keyRejected: true, listed: 0, listSource: "nowhere", available: [], selected: [], missing: settings.selected[provider.id] ?? [], entries: [] };

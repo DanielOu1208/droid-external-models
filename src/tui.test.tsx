@@ -13,6 +13,7 @@ const ENTER = "\r";
 const DOWN = "\u001B[B";
 const ESC = "\u001B";
 let modelRequests: string[] = [];
+let extraModels: string[] = [];
 
 let server: ReturnType<typeof Bun.serve>;
 let dir: string;
@@ -24,7 +25,25 @@ beforeAll(() => {
 		async fetch(req) {
 			const path = new URL(req.url).pathname;
 			if (path === "/models-dev") {
-				const models = Object.fromEntries(["alpha", "beta", "gamma"].map((id, i) => [id, { name: id.toUpperCase(), tool_call: true, limit: { context: 200000, output: 8000 }, cost: { output: 1 }, release_date: `2026-0${3 - i}-01` }]));
+				const specs = [
+					{ id: "alpha", name: "ALPHA", context: 200000, output: 8000, inputCost: 2, outputCost: 10, image: false, reasoning: true, release_date: "2026-03-01" },
+					{ id: "beta", name: "BETA", context: 1000000, output: 16000, inputCost: 0.2, outputCost: 1, image: true, reasoning: true, release_date: "2026-02-01" },
+					{ id: "gamma", name: "GAMMA", context: 128000, output: 8000, inputCost: 0, outputCost: 0, image: false, reasoning: false, release_date: "2026-01-01" },
+				];
+				const models = Object.fromEntries(
+					specs.map(s => [
+						s.id,
+						{
+							name: s.name,
+							tool_call: true,
+							reasoning: s.reasoning,
+							modalities: { input: s.image ? ["text", "image"] : ["text"], output: ["text"] },
+							limit: { context: s.context, output: s.output },
+							cost: { input: s.inputCost, output: s.outputCost },
+							release_date: s.release_date,
+						},
+					]),
+				);
 				return Response.json({ mock: { models } });
 			}
 			if (req.headers.get("authorization") !== `Bearer ${GOOD_KEY}`) return new Response("nope", { status: 401 });
@@ -33,7 +52,7 @@ beforeAll(() => {
 				modelRequests.push(body.model);
 				return body.model === "alpha" ? Response.json({ error: { message: "Model is retired" } }, { status: 400 }) : Response.json({ choices: [] });
 			}
-			return Response.json({ data: [{ id: "alpha" }, { id: "beta" }, { id: "gamma" }] });
+			return Response.json({ data: [...["alpha", "beta", "gamma"], ...extraModels].map(id => ({ id })) });
 		},
 	});
 });
@@ -75,6 +94,7 @@ beforeEach(() => {
 	process.env.HOME = dir;
 	delete process.env.XDG_CONFIG_HOME;
 	modelRequests = [];
+	extraModels = [];
 	writeSettings({ ...DEFAULT_SETTINGS, modelsDevUrl: `http://localhost:${server.port}/models-dev` });
 });
 
@@ -89,9 +109,9 @@ const droidModels = () => {
 	return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).customModels ?? [] : [];
 };
 
-function startApp(scheduler = fakeScheduler()) {
+function startApp(scheduler = fakeScheduler(), readClipboard: () => string | null = () => null) {
 	const opened: string[] = [];
-	const app = render(<App builtin={[provider()]} scheduler={scheduler} openUrl={url => opened.push(url)} />);
+	const app = render(<App builtin={[provider()]} scheduler={scheduler} openUrl={url => opened.push(url)} readClipboard={readClipboard} />);
 	const frame = () => app.lastFrame() ?? "";
 	const until = async (check: () => boolean, what: string) => {
 		const deadline = Date.now() + 4000;
@@ -611,6 +631,93 @@ describe("settings", () => {
 		await ui.press("\u001B[C");
 		await ui.waitFor("‹ off ›");
 		expect(ui.scheduler.calls).toEqual(["install", "remove"]);
+		ui.app.unmount();
+	});
+
+	test("home and provider screens show a visible search bar and accept Ctrl+F", async () => {
+		saveKey("mock", GOOD_KEY);
+		const ui = startApp();
+		await ui.waitFor("press / or Ctrl+F to filter providers");
+		await ui.press("", "m", "o", "c", "k");
+		await ui.waitFor("Search: mock▏");
+		await ui.press(ENTER);
+		await ui.waitFor("press / or Ctrl+F to filter models");
+		await ui.press("", "b", "e", "t", "a");
+		await ui.waitFor("Search: beta▏");
+		expect(ui.frame()).toContain("beta");
+		ui.app.unmount();
+	});
+
+	test("max output tokens cap can be adjusted in settings", async () => {
+		const ui = startApp();
+		await ui.waitFor("Mock Cloud");
+		await ui.press(",");
+		await ui.waitFor("Max output tokens cap");
+		await ui.press(DOWN, DOWN, DOWN, "\u001B[C");
+		await ui.waitFor("‹ 64k ›");
+		await ui.press(ESC);
+		await ui.waitFor("Mock Cloud");
+		expect(readSettings().maxOutputTokens).toBe(64000);
+		ui.app.unmount();
+	});
+});
+
+describe("TUI navigation, filtering, sorting, and clipboard paste", () => {
+	test("pressing a on Home opens key entry directly and Ctrl+V cleans pasted keys", async () => {
+		const ui = startApp(fakeScheduler(), () => `export MOCK_API_KEY="${GOOD_KEY}"\n`);
+		await ui.waitFor("Mock Cloud");
+		await ui.press("a");
+		await ui.waitFor("Add your Mock Cloud key");
+		await ui.press("\u0016");
+		await ui.waitFor("Stripped quotes");
+		await ui.press(ENTER);
+		await ui.waitFor("Mock Cloud accepted your key");
+		expect(getKey("mock")).toBe(GOOD_KEY);
+		for (const frame of ui.app.frames) expect(frame).not.toContain(GOOD_KEY);
+		ui.app.unmount();
+	});
+
+	test("Tab filters models, S cycles sort, and s syncs directly from the provider screen", async () => {
+		saveKey("mock", GOOD_KEY);
+		const ui = startApp();
+		await ui.waitFor("Mock Cloud");
+		await ui.press(ENTER);
+		await ui.waitFor("0 in Droid");
+		// Sort by cheapest -> gamma (free) comes first.
+		await ui.press("S");
+		await ui.waitFor("Sort: Cheapest");
+		const cheapestOrder = ui.frame().split("\n").filter(line => /\[[x ]\]/.test(line)).map(line => line.match(/\[[x ]\]\s+(\w+)/)?.[1]);
+		expect(cheapestOrder).toEqual(["gamma", "beta", "alpha"]);
+		// Tick gamma and sync directly without leaving the provider screen.
+		await ui.press(" ");
+		await ui.waitFor("1 in Droid");
+		await ui.press("s");
+		await ui.until(() => droidModels().length === 1, "direct sync from provider screen");
+		expect(droidModels()[0].model).toBe("gamma");
+		// Tab filters to Ticked only -> shows only gamma.
+		await ui.press("\t");
+		await ui.waitFor("[Ticked (1)]");
+		expect(ui.frame()).toContain("gamma");
+		expect(ui.frame()).not.toContain("[ ] alpha");
+		// Tab again filters to Vision -> shows only beta.
+		await ui.press("\t");
+		await ui.waitFor("[Vision]");
+		expect(ui.frame()).toContain("beta");
+		expect(ui.frame()).not.toContain("gamma");
+		ui.app.unmount();
+	});
+
+	test("pressing r on ProviderScreen refreshes models live from the API", async () => {
+		saveKey("mock", GOOD_KEY);
+		const ui = startApp();
+		await ui.waitFor("Mock Cloud");
+		await ui.press(ENTER);
+		await ui.waitFor("3 available");
+		expect(ui.frame()).not.toContain("delta");
+		extraModels = ["delta"];
+		await ui.press("r");
+		await ui.waitFor("(+1 new)");
+		expect(ui.frame()).toContain("delta");
 		ui.app.unmount();
 	});
 });
